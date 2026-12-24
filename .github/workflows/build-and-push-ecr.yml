@@ -1,0 +1,203 @@
+name: Build and Push Collector Image to ECR
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "main.py"
+      - "requirements.txt"
+      - "Dockerfile"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: collector-ecr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: Build and push Docker image
+    runs-on: ubuntu-latest
+
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+      ECR_URI: ${{ secrets.ECR_URI}}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Validate GitHub configuration
+        shell: bash
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+
+          : "${AWS_REGION:?GitHub Actions variable AWS_REGION is not set}"
+          : "${AWS_ACCOUNT_ID:?GitHub Actions variable AWS_ACCOUNT_ID is not set}"
+          : "${ECR_REPOSITORY:?GitHub Actions variable ECR_REPOSITORY is not set}"
+          : "${ECR_URI:?GitHub Actions variable ECR_URI is not set}"
+          : "${AWS_ROLE_ARN:?GitHub Actions secret AWS_ROLE_ARN is not set}"
+
+          if [[ ! -f Dockerfile ]]; then
+            echo "::error::Dockerfile was not found at the repository root"
+            exit 1
+          fi
+
+      - name: Debug GitHub OIDC claims
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          response=$(curl -fsS \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+
+          jwt=$(echo "$response" | jq -r '.value')
+          encoded_payload=$(echo "$jwt" | cut -d '.' -f2)
+
+          payload=$(python3 -c '
+          import base64, json, sys
+          value = sys.argv[1]
+          value += "=" * ((4 - len(value) % 4) % 4)
+          print(json.dumps(json.loads(base64.urlsafe_b64decode(value))))
+          ' "$encoded_payload")
+
+          echo "$payload" | jq '{
+            sub,
+            aud,
+            repository,
+            repository_id,
+            repository_owner,
+            repository_owner_id,
+            ref,
+            environment
+          }'
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActionsECR-${{ github.run_id }}
+
+      - name: Verify AWS account
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_account_id="$(aws sts get-caller-identity --query Account --output text)"
+          if [[ "${actual_account_id}" != "${AWS_ACCOUNT_ID}" ]]; then
+            echo "::error::Assumed IAM role belongs to account ${actual_account_id}, expected ${AWS_ACCOUNT_ID}"
+            exit 1
+          fi
+
+      - name: Verify ECR repository exists
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws ecr describe-repositories \
+          --registry-id "${AWS_ACCOUNT_ID}" \
+          --repository-names "${ECR_REPOSITORY}" \
+          --region "${AWS_REGION}"
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push immutable image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_URI }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      
+      
+      - name: Checkout GitOps repository
+        uses: actions/checkout@v4
+        with:
+          repository: aws-project-demonstration/gitops-repository
+          ref: main
+          token: ${{ secrets.GITOPS_PAT }}
+          path: gitops
+
+      - name: Update collector image tag
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          VALUES_FILE="gitops/charts/banknifty-oi-collector/values-dev.yaml"
+
+          if [[ ! -f "$VALUES_FILE" ]]; then
+            echo "::error::GitOps values file not found: $VALUES_FILE"
+            exit 1
+          fi
+
+          python3 -m pip install --quiet PyYAML
+
+          python3 - "$VALUES_FILE" "$IMAGE_TAG" <<'PY'
+          import sys
+          import yaml
+
+          file_path, image_tag = sys.argv[1], sys.argv[2]
+
+          with open(file_path, "r", encoding="utf-8") as file:
+              values = yaml.safe_load(file)
+
+          values.setdefault("image", {})["tag"] = image_tag
+
+          with open(file_path, "w", encoding="utf-8") as file:
+              yaml.safe_dump(values, file, sort_keys=False)
+          PY
+
+          cd gitops
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add charts/banknifty-oi-collector/values-dev.yaml
+
+          if git diff --cached --quiet; then
+            echo "No GitOps image tag changes detected."
+            exit 0
+          fi
+
+          git commit -m "chore: update collector image to ${IMAGE_TAG}"
+          git push origin main
+
+      - name: Report GitOps update
+        shell: bash
+        run: |
+          {
+            echo "## GitOps repository updated"
+            echo ""
+            echo "Repository: aws-project-demonstration/gitops-repository"
+            echo "Image tag: \`${GITHUB_SHA}\`"
+            echo "Updated file: \`charts/banknifty-oi-collector/values-dev.yaml\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+      - name: Write image details to workflow summary
+        shell: bash
+        run: |
+          {
+            echo "## Collector image published"
+            echo ""
+            echo "Image tag: \`${GITHUB_SHA}\`"
+            echo "Commit: \`${GITHUB_SHA}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
